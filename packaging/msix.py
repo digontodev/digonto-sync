@@ -37,11 +37,14 @@ def logos(app_dir, slug, dst):
         raise SystemExit("no app icon png in assets/")
     os.makedirs(dst, exist_ok=True)
 
-    def square(name, size, pad=0.0):
+    edge = src.width() * 16 // 512      # the empty edge around our tile: other programs' icons fill their square
+    full = src.copy(edge, edge, src.width() - 2 * edge, src.height() - 2 * edge)
+
+    def square(name, size, pad=0.0, trim=False):
         img = QImage(size, size, QImage.Format_ARGB32)
         img.fill(Qt.transparent)
         inner = int(round(size * (1 - 2 * pad)))
-        s = src.scaled(inner, inner, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        s = (full if trim else src).scaled(inner, inner, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         p = QPainter(img)
         p.drawImage((size - s.width()) // 2, (size - s.height()) // 2, s)
         p.end()
@@ -58,9 +61,12 @@ def logos(app_dir, slug, dst):
 
     square("StoreLogo.png", 50)
     square("Square44x44Logo.png", 44)
-    for t in (16, 24, 32, 48, 256):     # taskbar / Start without the coloured plate
-        square(f"Square44x44Logo.targetsize-{t}_altform-unplated.png", t)
-        square(f"Square44x44Logo.targetsize-{t}.png", t)
+    # taskbar, Start list, Alt+Tab: exact sizes for every screen scaling, without the coloured plate behind the icon
+    # (light and dark taskbar). Windows finds these files only through resources.pri, see index().
+    for t in (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256):
+        square(f"Square44x44Logo.targetsize-{t}.png", t, trim=True)
+        square(f"Square44x44Logo.targetsize-{t}_altform-unplated.png", t, trim=True)
+        square(f"Square44x44Logo.targetsize-{t}_altform-lightunplated.png", t, trim=True)
     square("Square71x71Logo.png", 71, 0.1)
     square("Square150x150Logo.png", 150, 0.15)
     square("Square310x310Logo.png", 310, 0.15)
@@ -118,16 +124,62 @@ def manifest(app, arch, exe):
 """
 
 
-def makeappx():
-    found = shutil.which("makeappx")
+def sdk_tool(name):
+    found = shutil.which(name)
     if found:
         return found
     kits = r"C:\Program Files (x86)\Windows Kits\10\bin"
     for sub in ("x64", "arm64", "x86"):
-        c = sorted(glob.glob(os.path.join(kits, "10.*", sub, "makeappx.exe")))
+        c = sorted(glob.glob(os.path.join(kits, "10.*", sub, name + ".exe")))
         if c:
             return c[-1]
-    raise SystemExit("makeappx.exe not found (Windows SDK)")
+    raise SystemExit(name + ".exe not found (Windows SDK)")
+
+
+PRI_CONFIG = """<?xml version="1.0" encoding="utf-8"?>
+<resources targetOsVersion="10.0.0" majorVersion="1">
+  <index root="\\" startIndexAt="\\">
+    <default>
+      <qualifier name="Language" value="en-US" />
+      <qualifier name="Contrast" value="standard" />
+      <qualifier name="Scale" value="100" />
+      <qualifier name="HomeRegion" value="001" />
+      <qualifier name="TargetSize" value="256" />
+      <qualifier name="LayoutDirection" value="LTR" />
+      <qualifier name="Theme" value="dark" />
+      <qualifier name="AlternateForm" value="" />
+      <qualifier name="DXFeatureLevel" value="DX9" />
+      <qualifier name="Configuration" value="" />
+      <qualifier name="DeviceFamily" value="Universal" />
+      <qualifier name="Custom" value="" />
+    </default>
+    <indexer-config type="folder" foldernameAsQualifier="true" filenameAsQualifier="true" qualifierDelimiter="." />
+  </index>
+</resources>
+"""
+
+
+def index(stage):
+    """resources.pri, the list of icon versions. Without it Windows knows only Square44x44Logo.png and puts it on a
+    square in the accent colour (blue corners around our round tile on the taskbar, seen 2 Jan 2027)."""
+    work = stage + "-pri"                     # only the icons: the program's own folders are not resources
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(stage, "Assets"), os.path.join(work, "root", "Assets"))
+    conf = os.path.join(work, "priconfig.xml")
+    with open(conf, "w", encoding="utf-8") as f:
+        f.write(PRI_CONFIG)
+    pri = os.path.join(stage, "resources.pri")
+    makepri = sdk_tool("makepri")
+    subprocess.run([makepri, "new", "/pr", os.path.join(work, "root"), "/cf", conf,
+                    "/mn", os.path.join(stage, "AppxManifest.xml"), "/of", pri, "/o"], check=True)
+    dump = os.path.join(work, "dump.xml")
+    subprocess.run([makepri, "dump", "/if", pri, "/of", dump, "/o"], check=True)
+    raw = open(dump, "rb").read()
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
+    n = len(re.findall(r"targetsize-\d+_altform-(?:light)?unplated\.png", text))
+    if not n:
+        raise SystemExit("resources.pri does not list the taskbar icons")
+    print("taskbar icons in resources.pri:", n)
 
 
 def main():
@@ -154,9 +206,10 @@ def main():
     if a.manifest_only:
         print(stage)
         return
+    index(stage)
     os.makedirs(a.out, exist_ok=True)
     out = os.path.join(a.out, f"{app['slug']}-windows-{a.arch}.msix")
-    subprocess.run([makeappx(), "pack", "/d", stage, "/p", out, "/o"], check=True)
+    subprocess.run([sdk_tool("makeappx"), "pack", "/d", stage, "/p", out, "/o"], check=True)
     print("MADE", out)
 
 
